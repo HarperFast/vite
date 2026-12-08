@@ -7,7 +7,7 @@
 	"minimumReleaseAge": "3 days",
 	"internalChecksFilter": "strict",
 	"lockFileMaintenance": { "enabled": false },
-	"constraints": { "npm": "^12.0.0" },
+	"constraints": { "npm": "^11" },
 	"packageRules": [
 		{
 			"groupName": "pin digests",
@@ -26,6 +26,12 @@
 			"description": "Hold conventional-changelog-conventionalcommits on v9: @semantic-release/release-notes-generator@14 bundles the Handlebars conventional-changelog-writer@8, and preset v10's function-based templates render empty release notes under writer@8. Drop once release-notes-generator ships a writer@9 major.",
 			"matchPackageNames": ["conventional-changelog-conventionalcommits"],
 			"allowedVersions": "<10"
+		},
+		{
+			"description": "Hold the npm tool constraint on v11: npm 12 defaults allow-remote to none, and harper's uWebSockets.js GitHub-tarball dependency makes Renovate's lockfile regeneration fail with EALLOWREMOTE. Drop once harper fetches uWS from the registry.",
+			"matchDepNames": ["npm"],
+			"matchFileNames": ["renovate.json"],
+			"allowedVersions": "<12"
 		}
 	]
 }
