@@ -105,6 +105,22 @@ function mockResponse() {
 /** A user object shaped like Harper's resolved super_user (the guard checks `role.permission.super_user`). */
 const SUPER_USER = { role: { permission: { super_user: true } } };
 
+/**
+ * Stub Harper's `system.hdb_session` table for one test. `databases.system` is a read-only accessor, so we
+ * redefine it (and restore it afterward) rather than assigning through it.
+ */
+function useSessionStore(t: any, getById: (id: string) => unknown) {
+	const original = Object.getOwnPropertyDescriptor(databases, 'system');
+	Object.defineProperty(databases, 'system', {
+		value: { hdb_session: { get: async (id: string) => getById(id) } },
+		configurable: true,
+	});
+	t.after(() => {
+		if (original) Object.defineProperty(databases, 'system', original);
+		else delete (databases as any).system;
+	});
+}
+
 describe('handleApplication — development mode', () => {
 	it('creates a Vite dev server with HMR and the "custom" app type when no ssr entry is configured', async (t) => {
 		process.env.DEV_MODE = 'true';
@@ -434,22 +450,6 @@ describe('handleApplication — HMR WebSocket gating', () => {
 		socket: { remoteAddress: opts.ip ?? '203.0.113.5' },
 	});
 
-	/**
-	 * Stub Harper's `system.hdb_session` table for one test. `databases.system` is a read-only accessor, so we
-	 * redefine it (and restore it afterward) rather than assigning through it.
-	 */
-	function useSessionStore(t: any, getById: (id: string) => unknown) {
-		const original = Object.getOwnPropertyDescriptor(databases, 'system');
-		Object.defineProperty(databases, 'system', {
-			value: { hdb_session: { get: async (id: string) => getById(id) } },
-			configurable: true,
-		});
-		t.after(() => {
-			if (original) Object.defineProperty(databases, 'system', original);
-			else delete (databases as any).system;
-		});
-	}
-
 	/** A stand-in for the raw socket Harper hands the upgrade chain: captures writes and whether it's closed. */
 	function mockSocket() {
 		const socket = { written: [] as string[], destroyed: false } as any;
@@ -549,8 +549,7 @@ describe('handleApplication — HMR WebSocket gating', () => {
 	});
 
 	it('authorizes a loopback upgrade under authorizeLocal (plain `harper dev`, no credentials)', async (t) => {
-		// bootDev runs with DEV_MODE=true, under which Harper trusts loopback for the HTTP surface; the gate
-		// mirrors that so the HMR socket connects on localhost with neither a Basic header nor a session cookie.
+		// bootDev runs with DEV_MODE=true, under which a local request needs neither a Basic header nor a session cookie.
 		const { scope, forwarded } = await bootDev(t);
 
 		const socket = mockSocket();
@@ -617,6 +616,301 @@ describe('handleApplication — HMR WebSocket gating', () => {
 			scope.logs.some((l) => l.level === 'warn' && /separate, ungated port/.test(l.message)),
 			'warns that the HMR WebSocket is ungated'
 		);
+	});
+});
+
+describe('handleApplication — which loopback requests the gates accept', () => {
+	type LocalRequest = { headers: Record<string, string>; method?: string; ip?: string; user?: unknown };
+
+	async function bootGates(
+		t: any,
+		{
+			devMode = true,
+			variable = undefined as string | undefined,
+			config = undefined as Record<string, unknown> | undefined,
+			root = {} as Record<string, unknown>,
+		} = {}
+	) {
+		if (devMode) process.env.DEV_MODE = 'true';
+		if (variable !== undefined) process.env.AUTHENTICATION_AUTHORIZELOCAL = variable;
+		t.after(() => {
+			delete process.env.DEV_MODE;
+			delete process.env.AUTHENTICATION_AUTHORIZELOCAL;
+		});
+		const middlewares = t.mock.fn((_req: any, _res: any, next: any) => next());
+		let bridge: any;
+		t.mock.method(viteWrapper, 'createServer', async (config: any) => {
+			bridge = config.server.hmr.server;
+			return { close: t.mock.fn(), middlewares };
+		});
+		useSessionStore(t, (id) => (id === 'live' ? { user: 'admin' } : null));
+		const getUser = async (name: string) => ({ role: { permission: { super_user: name === 'admin' } } });
+		const scope = makeScope({ withWebSocket: true, hmr: true, getUser });
+		(scope.server as any).config = { authentication: config, ...root };
+		(scope.server as any).authenticateUser = async (username: string, password: string) =>
+			password === 'secret' ? { role: { permission: { super_user: username === 'admin' } } } : undefined;
+		await handleApplication(scope);
+		const forwarded = t.mock.fn();
+		bridge.on('upgrade', forwarded);
+
+		const rawRequest = ({ headers, method = 'GET', ip = '127.0.0.1' }: LocalRequest, url: string) => ({
+			url,
+			method,
+			headers,
+			socket: { remoteAddress: ip },
+		});
+		return {
+			async http(request: LocalRequest): Promise<boolean> {
+				const res = mockResponse();
+				const harperRequest = { _nodeRequest: rawRequest(request, '/'), _nodeResponse: res, user: request.user };
+				void scope.httpHandler(harperRequest, () => 'HARPER');
+				await tick();
+				const allowed = middlewares.mock.callCount() === 1;
+				assert.strictEqual(res.statusCode, allowed ? 0 : 401, 'a request that does not reach Vite is challenged');
+				return allowed;
+			},
+			async upgrade(request: LocalRequest): Promise<boolean> {
+				const socket = { write: t.mock.fn(), destroy: t.mock.fn() };
+				await scope.upgradeHandler(rawRequest(request, HMR_PATH), socket, undefined, t.mock.fn());
+				const allowed = forwarded.mock.callCount() === 1;
+				assert.strictEqual(socket.destroy.mock.callCount(), allowed ? 0 : 1, 'a refused upgrade is closed');
+				return allowed;
+			},
+		};
+	}
+
+	const host = 'localhost:9926';
+	const link = { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' };
+	const noReferrerForm = { 'origin': 'null', 'sec-fetch-site': 'same-origin' };
+
+	const trusted: Array<[string, LocalRequest]> = [
+		['a client that is not a browser', { headers: { host } }],
+		['a request without a Host', { headers: {} }],
+		['a 127.0.0.1 Host', { headers: { host: '127.0.0.1:9926' } }],
+		['another loopback address as Host', { headers: { host: '127.10.0.12' } }],
+		['an IPv6 loopback Host', { headers: { host: '[::1]:9926' } }],
+		['an IPv6 loopback Host without brackets', { headers: { host: '::1' } }],
+		['a localhost subdomain as Host', { headers: { host: 'my-app2.dev.localhost:9926' } }],
+		['a Host in any case', { headers: { host: 'LocalHost:9926' } }],
+		['a loopback :authority', { headers: { ':authority': host } }],
+		['an IPv6 loopback :authority from Node, without brackets', { headers: { ':authority': '::1:9926' } }],
+		['a loopback :authority and Host', { headers: { ':authority': host, host } }],
+		['an IPv6 peer', { headers: { host }, ip: '::1' }],
+		['an IPv4-mapped peer', { headers: { host }, ip: '::ffff:127.0.0.1' }],
+		['a peer on a loopback alias', { headers: { host }, ip: '127.0.0.2' }],
+		['its own origin', { headers: { host, 'origin': `http://${host}`, 'sec-fetch-site': 'same-origin' } }],
+		['a frontend dev server', { headers: { host, 'origin': 'http://localhost:5173', 'sec-fetch-site': 'same-site' } }],
+		['an https localhost origin', { headers: { host, origin: 'https://localhost:30001' } }],
+		[
+			'a 127.0.0.1 origin, which is cross-site to localhost',
+			{ headers: { host, 'origin': 'http://127.0.0.1:5173', 'sec-fetch-site': 'cross-site' } },
+		],
+		['an address typed into the browser', { headers: { host, ...link, 'sec-fetch-site': 'none' } }],
+		['a request that no page made', { headers: { host, 'sec-fetch-site': 'none' } }],
+		['a same-site subresource', { headers: { host, 'sec-fetch-site': 'same-site' } }],
+		['a read from its own page', { headers: { host, 'sec-fetch-site': 'same-origin' } }],
+		['a followed link', { headers: { host, ...link } }],
+		['a form on its own page with a no-referrer policy', { headers: { host, ...noReferrerForm }, method: 'POST' }],
+	];
+
+	const refused: Array<[string, LocalRequest]> = [
+		['another origin', { headers: { host, origin: 'https://example.com' } }],
+		['an opaque origin', { headers: { host, origin: 'null' } }],
+		['an opaque origin on another site', { headers: { host, ...noReferrerForm, 'sec-fetch-site': 'cross-site' } }],
+		[
+			'a form on another port with a no-referrer policy',
+			{ headers: { host, ...noReferrerForm, 'sec-fetch-site': 'same-site' } },
+		],
+		['another origin behind a proxy', { headers: { host, ...noReferrerForm, origin: 'https://example.com' } }],
+		['an origin that starts like localhost', { headers: { host, origin: 'http://localhost.example.com' } }],
+		['an origin that ends like localhost', { headers: { host, origin: 'http://notlocalhost' } }],
+		['an origin that starts like loopback', { headers: { host, origin: 'http://127.0.0.1.example.com' } }],
+		['localhost as user info', { headers: { host, origin: 'http://localhost@example.com' } }],
+		['an origin on another IPv6 address', { headers: { host, origin: 'http://[2001:db8::1]:3000' } }],
+		['an IPv6 loopback origin without brackets', { headers: { host, origin: 'http://::1:3000' } }],
+		['an origin that is not http', { headers: { host, origin: 'capacitor://localhost' } }],
+		['an origin without a scheme', { headers: { host, origin: 'localhost:5173' } }],
+		['two origins', { headers: { host, origin: 'http://localhost, https://example.com' } }],
+		['two origins, the local one last', { headers: { host, origin: 'https://example.com, http://localhost' } }],
+		['a custom hostname', { headers: { host: 'example.com:9926' } }],
+		['a Host that starts like localhost', { headers: { host: 'localhost.example.com:9926' } }],
+		['a Host that ends like localhost', { headers: { host: 'notlocalhost:9926' } }],
+		['a Host that ends like IPv6 loopback', { headers: { host: '2001:db8::1' } }],
+		['a custom hostname reading from itself', { headers: { 'host': 'example.com', 'sec-fetch-site': 'same-origin' } }],
+		['a custom hostname as its own origin', { headers: { host: 'example.com', origin: 'http://example.com' } }],
+		['a custom hostname with a no-referrer policy', { headers: { host: 'example.com', ...noReferrerForm } }],
+		['a custom hostname with a localhost origin', { headers: { host: 'example.com', origin: 'http://localhost' } }],
+		['a custom :authority', { headers: { ':authority': 'example.com', host } }],
+		['a custom Host beside a loopback :authority', { headers: { ':authority': host, 'host': 'example.com' } }],
+		['an empty :authority', { headers: { ':authority': '', host } }],
+		['an empty Host', { headers: { host: '' } }],
+		['an empty origin', { headers: { host, origin: '' } }],
+		['the unspecified address as Host', { headers: { host: '0.0.0.0:9926' } }],
+		[
+			'a cross-site subresource',
+			{ headers: { host, 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'no-cors', 'sec-fetch-dest': 'image' } },
+		],
+		['a repeated Sec-Fetch-Site', { headers: { host, 'sec-fetch-site': 'same-origin, cross-site' } }],
+		[
+			'a repeated Sec-Fetch-Site, the local one last',
+			{ headers: { host, 'sec-fetch-site': 'cross-site, same-origin' } },
+		],
+		['a cross-site frame', { headers: { host, ...link, 'sec-fetch-dest': 'iframe' } }],
+		['a cross-site embed', { headers: { host, ...link, 'sec-fetch-dest': 'embed' } }],
+		['a cross-site document that is not navigated to', { headers: { host, ...link, 'sec-fetch-mode': 'no-cors' } }],
+		['a cross-site form submission', { headers: { host, ...link }, method: 'POST' }],
+		['an IPv4-compatible peer, which is not loopback', { headers: { host }, ip: '::127.0.0.1' }],
+		['an empty Authorization header', { headers: { host: 'example.com', authorization: '' } }],
+		['a session that no longer exists', { headers: { host: 'example.com', cookie: 'example.com-hdb-session=gone' } }],
+	];
+
+	const remote: Array<[string, LocalRequest]> = [
+		['an IPv4-mapped peer that is not loopback', { headers: { host }, ip: '::ffff:203.0.113.5' }],
+		[
+			'a peer that says it forwards for loopback',
+			{ headers: { host, 'x-forwarded-for': '127.0.0.1' }, ip: '203.0.113.5' },
+		],
+		['a peer outside 127.0.0.x', { headers: { host }, ip: '127.1.0.1' }],
+	];
+
+	for (const gate of ['http', 'upgrade'] as const) {
+		for (const [name, request] of trusted) {
+			it(`${gate}: trusts ${name}`, async (t) => {
+				const gates = await bootGates(t);
+				assert.strictEqual(await gates[gate](request), true);
+			});
+		}
+
+		for (const [name, request] of [...refused, ...remote]) {
+			it(`${gate}: asks for credentials from ${name}`, async (t) => {
+				const gates = await bootGates(t);
+				assert.strictEqual(await gates[gate](request), false);
+			});
+		}
+
+		for (const origin of ['https://example.com', 'null']) {
+			it(`${gate}: accepts valid credentials from any host, with the origin ${origin}`, async (t) => {
+				const gates = await bootGates(t);
+				const authorization = 'Basic ' + Buffer.from('admin:secret').toString('base64');
+				const headers = { host: 'example.com', origin, authorization };
+				assert.strictEqual(await gates[gate]({ headers }), true);
+			});
+		}
+
+		for (const credentials of ['admin:wrong', 'reader:secret']) {
+			it(`${gate}: refuses ${credentials} from another origin`, async (t) => {
+				const gates = await bootGates(t);
+				const authorization = 'Basic ' + Buffer.from(credentials).toString('base64');
+				const headers = { host, origin: 'https://example.com', authorization };
+				assert.strictEqual(await gates[gate]({ headers }), false);
+			});
+		}
+
+		for (const settings of [
+			...['false', 'FALSE', ' 0 ', ''].map((variable) => ({ variable })),
+			{ variable: 'false', config: { authorizeLocal: true } },
+			{ config: { authorizeLocal: false } },
+			// Harper writes the variable to its config, so this one comes from an app's `.env`
+			{ variable: 'true', config: { authorizeLocal: false } },
+			{ devMode: false, variable: 'true' },
+			{ config: { authorizeLocal: 'false' } }, // quoted in the file, which Harper's validation lets through
+			{ devMode: false, config: { authorizeLocal: null } },
+			// Harper goes by the path in lower case, and by the last one if there are several
+			{ config: { authorizelocal: false } },
+			{ root: { Authentication: { authorizeLocal: false } } },
+			{ config: { authorizeLocal: true }, root: { authentication_authorizeLocal: false } },
+		]) {
+			it(`${gate}: asks a local request for credentials with ${JSON.stringify(settings)}`, async (t) => {
+				const gates = await bootGates(t, settings);
+				assert.strictEqual(await gates[gate]({ headers: { host } }), false);
+				const cookie = 'localhost%3A9926-hdb-session=live';
+				assert.strictEqual(await gates[gate]({ headers: { host, cookie }, user: SUPER_USER }), true, 'a session');
+			});
+		}
+
+		for (const settings of [
+			{ devMode: false, variable: 'true', config: { authorizeLocal: true } },
+			{ devMode: false, config: { authorizeLocal: true } },
+			{ config: { authorizeLocal: null } },
+			{ devMode: false, config: { authorizelocal: false, authorizeLocal: true } },
+		]) {
+			it(`${gate}: trusts a local request, and only that, with ${JSON.stringify(settings)}`, async (t) => {
+				const gates = await bootGates(t, settings);
+				const headers = { host, origin: 'https://example.com' };
+				assert.strictEqual(await gates[gate]({ headers, user: SUPER_USER }), false);
+				assert.strictEqual(await gates[gate]({ headers: { host } }), true);
+			});
+		}
+	}
+
+	// which loopback requests `authorizeLocal` covers depends on Harper's version, so its user alone settles nothing
+	for (const [name, request] of refused) {
+		it(`http: asks for credentials from ${name}, even if Harper resolved a super_user`, async (t) => {
+			const gates = await bootGates(t);
+			assert.strictEqual(await gates.http({ ...request, user: SUPER_USER }), false);
+		});
+	}
+
+	for (const [name, request] of [
+		['an Authorization header', { headers: { host: 'example.com', authorization: 'Bearer token' } }],
+		[
+			'an Authorization header from an opaque origin',
+			{ headers: { host: 'example.com', origin: 'null', authorization: 'Bearer token' } },
+		],
+		['a peer that is not loopback', { headers: { host: 'example.com' }, ip: '203.0.113.5' }],
+		['a session of its own origin', { headers: { host: 'example.com', cookie: 'example.com-hdb-session=live' } }],
+	] as Array<[string, LocalRequest]>) {
+		it(`http: accepts the super_user Harper resolved for ${name}`, async (t) => {
+			const gates = await bootGates(t);
+			assert.strictEqual(await gates.http({ ...request, user: SUPER_USER }), true);
+		});
+	}
+
+	// some version of Harper reads each of these as on
+	for (const settings of [
+		{ variable: 'false' },
+		{ variable: 'false', config: { authorizeLocal: false } },
+		{ variable: 'true', config: { authorizeLocal: false } },
+		{ config: { authorizeLocal: 'false' } },
+	]) {
+		it(`http: asks a local request for credentials with ${JSON.stringify(settings)}, even if Harper resolved a super_user`, async (t) => {
+			const gates = await bootGates(t, settings);
+			assert.strictEqual(await gates.http({ headers: { host }, user: SUPER_USER }), false);
+		});
+	}
+
+	for (const [name, headers] of [
+		['localhost', { host }],
+		['a custom hostname', { host: 'example.com' }],
+		['another origin', { host, origin: 'https://example.com' }],
+	] as Array<[string, Record<string, string>]>) {
+		it(`http: accepts the super_user Harper resolved for ${name} if its config has authorizeLocal: false`, async (t) => {
+			const gates = await bootGates(t, { config: { authorizeLocal: false } });
+			assert.strictEqual(await gates.http({ headers, user: SUPER_USER }), true);
+		});
+	}
+
+	it('http: asks for credentials if authorizeLocal became false after the start, even if Harper resolved a super_user', async (t) => {
+		const config = { authorizeLocal: true };
+		const gates = await bootGates(t, { config });
+		config.authorizeLocal = false;
+		assert.strictEqual(await gates.http({ headers: { host }, user: SUPER_USER }), false);
+	});
+
+	it('http: accepts the super_user Harper resolved for a local request outside dev mode', async (t) => {
+		const gates = await bootGates(t, { devMode: false });
+		assert.strictEqual(await gates.http({ headers: { host }, user: SUPER_USER }), true);
+	});
+
+	it('http: asks for credentials from a local request outside dev mode when Harper resolved no user', async (t) => {
+		const gates = await bootGates(t, { devMode: false });
+		assert.strictEqual(await gates.http({ headers: { host } }), false);
+	});
+
+	it('http: asks for credentials from a session when Harper resolved no user', async (t) => {
+		const gates = await bootGates(t);
+		const headers = { host: 'example.com', cookie: 'example.com-hdb-session=live' };
+		assert.strictEqual(await gates.http({ headers }), false);
 	});
 });
 
