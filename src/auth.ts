@@ -8,6 +8,9 @@ const LOOPBACK_HOST = new RegExp(String.raw`^(?:${LOOPBACK}|::1(?::\d+)?)$`, 'i'
 const LOOPBACK_ORIGIN = new RegExp(`^https?://${LOOPBACK}$`, 'i');
 const SAME_SITE = /^(?:same-origin|same-site|none)$/;
 
+/** How many session cookies of one name Harper looks up, in the releases after 5.5.0-beta.1. */
+const MAX_SESSION_COOKIES = 8;
+
 /**
  * Harper's canonical "is this a super_user" check. Matches how Harper itself gates privileged paths
  * (e.g. impersonation, token minting): the resolved user carries `role.permission.super_user === true`.
@@ -108,7 +111,7 @@ async function authenticateBasic(scope: Scope, req: any): Promise<User | undefin
  *      `X-Forwarded-For`) and the headers must name only this machine (see `isSentLocally`).
  *   2. An `Authorization: Basic` header, validated exactly like the HTTP gate. CLI clients attach it to the
  *      handshake, and so does Chrome once its user has answered the HTTP gate's prompt.
- *   3. The `hdb-session` cookie Harper sets after any successful login (sessions are on by default). Cookies
+ *   3. The `hdb-session` cookie Harper sets for an origin after a login there (sessions are on by default). Cookies
  *      ARE reliably sent on a same-origin upgrade, so this is the path that carries a logged-in admin's
  *      identity from the page to a remotely-exposed HMR socket.
  *
@@ -192,7 +195,7 @@ function isAuthorizeLocalOff(scope: Scope): boolean {
  * A setting from the `authentication` section of Harper's config. Harper finds one by its path in lower case, joined
  * with `_`, so other spellings of the keys count as well, and the last one in the file wins.
  */
-function authenticationConfig(scope: Scope, name: 'authorizeLocal'): unknown {
+function authenticationConfig(scope: Scope, name: 'authorizeLocal' | 'enableSessions'): unknown {
 	const find = (section: unknown, path: string): unknown[] =>
 		Object.entries(section ?? {}).flatMap(([key, value]) => {
 			const start = key.toLowerCase();
@@ -204,48 +207,70 @@ function authenticationConfig(scope: Scope, name: 'authorizeLocal'): unknown {
 }
 
 /**
- * Resolve the user named by a Harper `hdb-session` cookie on the request, or `undefined`. Harper stores
- * sessions in `system.hdb_session` keyed by the id carried in the cookie; the cookie NAME is origin-prefixed
- * (e.g. `localhost_9926-hdb-session`), so we match any cookie whose name ends in `hdb-session` rather than
- * reconstructing Harper's exact prefix. Resolving a user from a session id needs no password — the id is the
- * proof — which is why this uses `getUser` (and why `authenticateBasic`, validating a password, must not).
+ * Resolve the user named by the request's Harper `hdb-session` cookie, or `undefined`. Harper stores sessions in
+ * `system.hdb_session` keyed by the id carried in the cookie. Resolving a user from a session id needs no
+ * password — the id is the proof — which is why this uses `getUser` (and why `authenticateBasic`, validating a
+ * password, must not).
  */
 async function authenticateSessionCookie(scope: Scope, req: any): Promise<User | undefined> {
-	const cookieHeader = req?.headers?.cookie;
-	if (typeof cookieHeader !== 'string' || cookieHeader.length === 0) return undefined;
+	// Harper ignores the cookie as well then, but keeps the sessions it had already issued in its table. A quoted 'false'
+	// does not turn sessions off there either.
+	if (authenticationConfig(scope, 'enableSessions') === false) return undefined;
 
 	// `system.hdb_session` is an internal Harper table; feature-detect it so this stays a no-op outside Harper
 	// (unit tests) or on a host that doesn't expose it.
 	const sessionStore = (databases as any)?.system?.hdb_session;
 	if (typeof sessionStore?.get !== 'function') return undefined;
 
-	for (const id of sessionIds(cookieHeader)) {
-		try {
+	try {
+		for (const id of new Set(sessionIds(req?.headers ?? {}))) {
 			const session = await sessionStore.get(id);
-			const username = session?.user;
-			if (typeof username !== 'string' || username.length === 0) continue;
-			const user = await scope.server?.getUser?.(username, null, req);
-			if (isSuperUser(user)) return user;
-		} catch {
-			// Unreadable session / store error — try the next candidate, else fall through to undefined.
+			// There is none if the cookie comes from another Harper on this host and port, or if the session has expired or
+			// been deleted. One that was signed out still exists, without a user (until `authentication.cookie.expires`
+			// removes it, if that is set), so it ends the search.
+			if (!session) continue;
+			const username = session.user;
+			if (typeof username !== 'string' || username.length === 0) return undefined;
+			return await scope.server?.getUser?.(username, null, req);
 		}
+		return undefined;
+	} catch {
+		return undefined;
 	}
-	return undefined;
 }
 
-/** Session ids from every `*hdb-session` cookie in a Cookie header (a request can carry more than one). */
-function sessionIds(cookieHeader: string): string[] {
-	const ids: string[] = [];
-	for (const pair of cookieHeader.split(/;\s*/)) {
-		const eq = pair.indexOf('=');
-		if (eq === -1) continue;
-		const name = pair.slice(0, eq).trim();
-		if (name === 'hdb-session' || name.endsWith('-hdb-session')) {
-			const value = pair.slice(eq + 1).trim();
-			if (value) ids.push(value);
-		}
-	}
-	return ids;
+/**
+ * The session ids from the cookies that belong to the request's own site: the `Origin` it states, or else its host.
+ * Harper puts the site in the cookie's name (e.g. `localhost%3A9926-hdb-session`). A browser can hold several cookies of
+ * one name, for example after `authentication.cookie.domains` changed, and sends the oldest first.
+ *
+ * Keep the name in step with `sessionCookiePrefix` in Harper's `security/sessionCookie.ts`, and the rest with the session
+ * lookup in `authentication` in its `security/auth.ts`.
+ */
+function sessionIds(headers: Record<string, any>): string[] {
+	const stated = statedOrigin(headers);
+	// `null` names no site, so no session belongs to it
+	if (stated === 'null') return [];
+	// HTTP/2 sends `:authority` in place of `Host`
+	const host: string | undefined = headers[':authority'] ?? headers.host;
+	const origin = stated || host;
+	if (!origin) return cookieIds(headers.cookie, 'hdb-session');
+	const site = origin.replace(/^https?:\/\//, '');
+	const current = cookieIds(headers.cookie, `${encodeURIComponent(site).replace(/_/g, '%5F')}-hdb-session`);
+	// Harper 5.5.0-beta.1 and the releases before it only replace the first non-word character with `_` (e.g.
+	// `localhost_9926-hdb-session`), which gives some sites the same name. So a cookie with such a name is read only for
+	// the host the request was sent to. Of several, those releases only read the first.
+	if (site !== host) return current;
+	return [...current, ...cookieIds(headers.cookie, `${site.replace(/\W/, '_')}-hdb-session`, 1)];
+}
+
+/** Splits the header as Harper does, so that both read the same cookies. */
+function cookieIds(header: unknown, name: string, limit = MAX_SESSION_COOKIES): string[] {
+	if (typeof header !== 'string') return [];
+	const pairs = header.split(/;\s+/).filter((cookie) => cookie.startsWith(`${name}=`));
+	const ids = pairs.slice(0, limit).map((pair) => pair.slice(name.length + 1).split(';', 1)[0]);
+	// a key that starts with `idp:` holds a user from an identity provider, not a session
+	return ids.filter((id) => !id.startsWith('idp:'));
 }
 
 /** Send a `401` asking the browser to collect Basic credentials. */

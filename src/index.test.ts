@@ -502,7 +502,8 @@ describe('handleApplication — HMR WebSocket gating', () => {
 
 		const socket = mockSocket();
 		const next = t.mock.fn();
-		await scope.upgradeHandler(upgradeRequest({ cookie: 'app_9926-hdb-session=sess-1' }), socket, undefined, next);
+		const headers = { host: 'app:9926', origin: 'http://app:9926', cookie: 'app%3A9926-hdb-session=sess-1' };
+		await scope.upgradeHandler(upgradeRequest(headers), socket, undefined, next);
 
 		assert.strictEqual(forwarded.mock.callCount(), 1, 'the upgrade is handed to Vite');
 		assert.strictEqual(next.mock.callCount(), 0, 'a handled upgrade does not fall through to Harper');
@@ -542,7 +543,8 @@ describe('handleApplication — HMR WebSocket gating', () => {
 		});
 
 		const socket = mockSocket();
-		await scope.upgradeHandler(upgradeRequest({ cookie: 'app-hdb-session=sess-1' }), socket, undefined, t.mock.fn());
+		const headers = { host: 'app', cookie: 'app-hdb-session=sess-1' };
+		await scope.upgradeHandler(upgradeRequest(headers), socket, undefined, t.mock.fn());
 
 		assert.strictEqual(forwarded.mock.callCount(), 0, 'a non-super_user is refused');
 		assert.strictEqual(socket.destroyed, true);
@@ -643,8 +645,25 @@ describe('handleApplication — which loopback requests the gates accept', () =>
 			bridge = config.server.hmr.server;
 			return { close: t.mock.fn(), middlewares };
 		});
-		useSessionStore(t, (id) => (id === 'live' ? { user: 'admin' } : null));
-		const getUser = async (name: string) => ({ role: { permission: { super_user: name === 'admin' } } });
+		const lookups: string[] = [];
+		useSessionStore(t, (id) => {
+			lookups.push(id);
+			// Harper's table throws without an id, and answers `null` for one it does not have
+			if (id === undefined || id === 'unreadable') throw new Error(`cannot read session ${id}`);
+			const stored: Record<string, object> = {
+				live: { user: 'admin' },
+				reader: { user: 'reader' },
+				inactive: { user: 'inactive' },
+				signedOut: { user: null },
+				visitor: { cart: 1 },
+			};
+			if (id.startsWith('idp:')) return { identityPrincipal: { username: 'admin' } };
+			return stored[id] ?? null;
+		});
+		const getUser = async (name: string) => {
+			if (name === 'inactive') throw new Error('User is inactive');
+			return { role: { permission: { super_user: name === 'admin' } } };
+		};
 		const scope = makeScope({ withWebSocket: true, hmr: true, getUser });
 		(scope.server as any).config = { authentication: config, ...root };
 		(scope.server as any).authenticateUser = async (username: string, password: string) =>
@@ -660,6 +679,7 @@ describe('handleApplication — which loopback requests the gates accept', () =>
 			socket: { remoteAddress: ip },
 		});
 		return {
+			lookups,
 			async http(request: LocalRequest): Promise<boolean> {
 				const res = mockResponse();
 				const harperRequest = { _nodeRequest: rawRequest(request, '/'), _nodeResponse: res, user: request.user };
@@ -762,6 +782,10 @@ describe('handleApplication — which loopback requests the gates accept', () =>
 		['an IPv4-compatible peer, which is not loopback', { headers: { host }, ip: '::127.0.0.1' }],
 		['an empty Authorization header', { headers: { host: 'example.com', authorization: '' } }],
 		['a session that no longer exists', { headers: { host: 'example.com', cookie: 'example.com-hdb-session=gone' } }],
+		[
+			'another origin with the session of localhost',
+			{ headers: { host, origin: 'https://example.com', cookie: 'localhost%3A9926-hdb-session=live' } },
+		],
 	];
 
 	const remote: Array<[string, LocalRequest]> = [
@@ -773,7 +797,179 @@ describe('handleApplication — which loopback requests the gates accept', () =>
 		['a peer outside 127.0.0.x', { headers: { host }, ip: '127.1.0.1' }],
 	];
 
+	const site = 'app.example.com:9926';
+	const origin = `https://${site}`;
+	const cookie = 'app.example.com%3A9926-hdb-session';
+	// what earlier versions of Harper call it, for `namesake` as well
+	const earlierCookie = 'app_example.com:9926-hdb-session';
+	const namesake = 'https://app-example.com:9926';
+
+	const sessions: Array<[string, Record<string, string>, boolean]> = [
+		['of its Origin', { host: site, origin, cookie: `${cookie}=live` }, true],
+		['of its Origin when its Host is another', { host: 'proxy', origin, cookie: `${cookie}=live` }, true],
+		['of its Host when it has no Origin', { host: site, cookie: `${cookie}=live` }, true],
+		['of its :authority when it has no Host', { ':authority': site, 'cookie': `${cookie}=live` }, true],
+		['of its :authority when its Host is another', { ':authority': site, host, 'cookie': `${cookie}=live` }, true],
+		['of its Host when its Origin is another', { host: site, origin: namesake, cookie: `${cookie}=live` }, false],
+		['of another host', { host: site, origin, cookie: 'example.com-hdb-session=live' }, false],
+		['of another port', { host: site, origin, cookie: 'app.example.com%3A9925-hdb-session=live' }, false],
+		[
+			'of its Host when a form there has a no-referrer policy',
+			{ host: site, ...noReferrerForm, cookie: `${cookie}=live` },
+			true,
+		],
+		[
+			'of its Host when a page on another site has a no-referrer policy',
+			{ 'host': site, ...noReferrerForm, 'sec-fetch-site': 'cross-site', 'cookie': `${cookie}=live` },
+			false,
+		],
+		['of its Host when its Origin is opaque', { host: site, origin: 'null', cookie: `${cookie}=live` }, false],
+		[
+			'named null when a form on its Host has a no-referrer policy',
+			{ host: site, ...noReferrerForm, cookie: 'null-hdb-session=live' },
+			false,
+		],
+		['named null when its Origin is opaque', { host: site, origin: 'null', cookie: 'null-hdb-session=live' }, false],
+		...['cross-site', 'same-site'].map((from): [string, Record<string, string>, boolean] => [
+			`named null when its Origin is opaque and the request is ${from}`,
+			{ 'host': site, 'origin': 'null', 'sec-fetch-site': from, 'cookie': 'null-hdb-session=live' },
+			false,
+		]),
+		// the earlier name counts for the request's own host, and for `null` it is the same name
+		[
+			'named null when its Origin is opaque and its Host is called null',
+			{ host: 'null', origin: 'null', cookie: 'null-hdb-session=live' },
+			false,
+		],
+		['of its Host when that is called null', { host: 'null', cookie: 'null-hdb-session=live' }, true],
+		[
+			'of its Origin when that is http://null',
+			{ host: 'null', origin: 'http://null', cookie: 'null-hdb-session=live' },
+			true,
+		],
+		['of no host', { host: site, origin, cookie: 'hdb-session=live' }, false],
+		['of no host when the request names none', { cookie: 'hdb-session=live' }, true],
+		['of a host with underscores', { host: 'my_dev_app', cookie: 'my%5Fdev%5Fapp-hdb-session=live' }, true],
+		['among other cookies', { host: site, cookie: `a=1; example.com-hdb-session=gone; ${cookie}=live; b=2` }, true],
+		['before another cookie with no space between them', { host: site, cookie: `${cookie}=live;b=2` }, true],
+		['that comes first of two with the same name', { host: site, cookie: `${cookie}=live; ${cookie}=gone` }, true],
+		[
+			'with the earlier name of its Origin when its Host is the same',
+			{ host: site, origin, cookie: `${earlierCookie}=live` },
+			true,
+		],
+		['with the earlier name of its Host when it has no Origin', { host: site, cookie: `${earlierCookie}=live` }, true],
+		['with the earlier name of its :authority', { ':authority': site, 'cookie': `${earlierCookie}=live` }, true],
+		[
+			'with the earlier name of its Origin when its :authority is the same',
+			{ ':authority': site, origin, 'cookie': `${earlierCookie}=live` },
+			true,
+		],
+		[
+			'with the earlier name of its :authority when its Origin is another with that name',
+			{ ':authority': site, 'origin': namesake, 'cookie': `${earlierCookie}=live` },
+			false,
+		],
+		[
+			'with the earlier name of its Host when a form there has a no-referrer policy',
+			{ host: site, ...noReferrerForm, cookie: `${earlierCookie}=live` },
+			true,
+		],
+		[
+			'with the earlier name of its Host when a page on another site has a no-referrer policy',
+			{ 'host': site, ...noReferrerForm, 'sec-fetch-site': 'cross-site', 'cookie': `${earlierCookie}=live` },
+			false,
+		],
+		[
+			'with the earlier name of its Host when its Origin is another with that name',
+			{ host: site, origin: namesake, cookie: `${earlierCookie}=live` },
+			false,
+		],
+		[
+			'with the earlier name of its Origin when its Host is another',
+			{ host, origin, cookie: `${earlierCookie}=live` },
+			false,
+		],
+		[
+			'with the earlier name of its Origin when its Host has another port',
+			{ host: 'app.example.com', origin, cookie: `${earlierCookie}=live` },
+			false,
+		],
+		[
+			'with the earlier name of another port',
+			{ host: site, origin, cookie: 'app_example.com:9925-hdb-session=live' },
+			false,
+		],
+		['after one with the earlier name', { host: site, cookie: `${earlierCookie}=gone; ${cookie}=live` }, true],
+		[
+			'with the earlier name if the session of the one with the current name does not exist',
+			{ host: site, cookie: `${cookie}=gone; ${earlierCookie}=live` },
+			true,
+		],
+		[
+			'with the earlier name if the one with the current name is empty',
+			{ host: site, cookie: `${cookie}=; ${earlierCookie}=live` },
+			true,
+		],
+		...['signedOut', 'visitor', 'reader', 'inactive', 'unreadable'].map(
+			(id): [string, Record<string, string>, boolean] => [
+				`with the earlier name if the session of the one with the current name is "${id}"`,
+				{ host: site, cookie: `${earlierCookie}=live; ${cookie}=${id}` },
+				false,
+			]
+		),
+		[
+			'with the earlier name of its Origin when its Host is another, even if the session of the one with the current name does not exist',
+			{ host, origin, cookie: `${cookie}=gone; ${earlierCookie}=live` },
+			false,
+		],
+		[
+			'after eight cookies with other names',
+			{ host: site, cookie: `${'example.com-hdb-session=gone; '.repeat(8)}${cookie}=live` },
+			true,
+		],
+		...(
+			[
+				['one with the same name whose session does not exist', ['gone'], true],
+				['one with the same name whose session has no user', ['signedOut'], false],
+				['one with the same name whose value starts with idp:', ['idp:1'], true],
+				['seven with the same name whose sessions do not exist', [...'abcdefg'], true],
+				['eight with the same name whose sessions do not exist', Array(8).fill('gone'), false],
+				['eight with the same name and no value', Array(8).fill(''), false],
+				['eight with the same name, the first of which starts with idp:', ['idp:1', ...Array(7).fill('gone')], false],
+			] as Array<[string, string[], boolean]>
+		).map(([others, ids, accepted]): [string, Record<string, string>, boolean] => [
+			`after ${others}`,
+			{ host: site, cookie: [...ids, 'live'].map((id) => `${cookie}=${id}`).join('; ') },
+			accepted,
+		]),
+		[
+			'of no host when the request names none, after one whose session does not exist',
+			{ cookie: 'hdb-session=gone; hdb-session=live' },
+			true,
+		],
+		[
+			'with the earlier name of its Host after one with the same name whose session does not exist',
+			{ host: site, cookie: `${earlierCookie}=gone; ${earlierCookie}=live` },
+			false,
+		],
+	];
+
 	for (const gate of ['http', 'upgrade'] as const) {
+		for (const [name, headers, accepted] of sessions) {
+			it(`${gate}: ${accepted ? 'accepts' : 'ignores'} the session cookie ${name}`, async (t) => {
+				// with local trust off by the variable, both gates check the session of every request in the table
+				const gates = await bootGates(t, { variable: 'false' });
+				assert.strictEqual(await gates[gate]({ headers, user: SUPER_USER }), accepted);
+			});
+		}
+
+		it(`${gate}: looks up a session once when the current and the earlier name are the same`, async (t) => {
+			const gates = await bootGates(t, { variable: 'false' });
+			await gates[gate]({ headers: { host: 'app', cookie: 'app-hdb-session=gone' }, user: SUPER_USER });
+			assert.deepStrictEqual(gates.lookups, ['gone']);
+		});
+
 		for (const [name, request] of trusted) {
 			it(`${gate}: trusts ${name}`, async (t) => {
 				const gates = await bootGates(t);
@@ -839,6 +1035,20 @@ describe('handleApplication — which loopback requests the gates accept', () =>
 				const headers = { host, origin: 'https://example.com' };
 				assert.strictEqual(await gates[gate]({ headers, user: SUPER_USER }), false);
 				assert.strictEqual(await gates[gate]({ headers: { host } }), true);
+			});
+		}
+
+		for (const [key, value] of [
+			['enableSessions', true],
+			['enableSessions', 'false'],
+			['enableSessions', false],
+			['enablesessions', false],
+		] as Array<[string, unknown]>) {
+			const config = { [key]: value };
+			it(`${gate}: ${value ? 'accepts' : 'ignores'} a session if Harper's config has ${JSON.stringify(config)}`, async (t) => {
+				const gates = await bootGates(t, { config });
+				const headers = { host: 'example.com', cookie: 'example.com-hdb-session=live' };
+				assert.strictEqual(await gates[gate]({ headers, user: SUPER_USER }), Boolean(value));
 			});
 		}
 	}

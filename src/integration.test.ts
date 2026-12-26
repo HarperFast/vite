@@ -79,6 +79,11 @@ function statusFor(baseURL: string, path: string, headers: Record<string, string
 }
 
 const customHost = 'app.example.com:9926';
+// Harper 5.5.0-beta.1 and the releases before it give the session cookies of both the same name.
+const namesake = 'http://app-example.com:9926';
+// Harper sets a cookie with one of these names for `customHost`; which one depends on its version
+const cookieName = 'app.example.com%3A9926-hdb-session';
+const earlierCookieName = 'app_example.com:9926-hdb-session';
 const noReferrerForm = { 'Origin': 'null', 'Sec-Fetch-Site': 'same-origin' };
 
 const upgradeHeaders = {
@@ -111,6 +116,28 @@ function credentialTests(ctx: StartedHarperTestContext) {
 		});
 	}
 }
+
+async function logIn(ctx: StartedHarperTestContext, origin: string): Promise<string> {
+	const login = await fetch(ctx.harper.operationsAPIURL, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json', 'Origin': origin },
+		body: JSON.stringify({ operation: 'login', ...ctx.harper.admin }),
+	});
+	const cookie = login.headers.get('set-cookie')?.split(';')[0] ?? '';
+	ok(cookie.includes('hdb-session='), 'logging in sets a session cookie');
+	return cookie;
+}
+
+async function logOut(ctx: StartedHarperTestContext, origin: string, cookie: string): Promise<void> {
+	const logout = await fetch(ctx.harper.operationsAPIURL, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json', 'Origin': origin, 'Cookie': cookie },
+		body: JSON.stringify({ operation: 'logout' }),
+	});
+	strictEqual(logout.status, 200, 'logging out');
+}
+
+const sessionIdOf = (cookie: string) => cookie.slice(cookie.indexOf('=') + 1);
 
 suite('harper dev: server-renders with HMR over HTTP, and falls through to Harper resources', () => {
 	// `setupHarperWithFixture` populates `ctx.harper` in place; it's fully set by the time any test runs.
@@ -155,6 +182,33 @@ suite('harper dev: server-renders with HMR over HTTP, and falls through to Harpe
 	});
 
 	credentialTests(ctx);
+
+	test('the HMR WebSocket accepts the session cookie Harper set for its own origin only', async () => {
+		const Origin = `http://${customHost}`;
+		const id = sessionIdOf(await logIn(ctx, Origin));
+		for (const name of [cookieName, earlierCookieName]) {
+			const headers = { ...upgradeHeaders, Host: customHost, Cookie: `${name}=${id}` };
+			const upgrade = (origin: string) => statusFor(ctx.harper.httpURL, HMR_PATH, { ...headers, Origin: origin });
+			strictEqual(await upgrade(Origin), 101, `${name}: its own origin`);
+			strictEqual(await upgrade('http://other.example.com'), 401, `${name}: another origin`);
+			strictEqual(await upgrade(namesake), 401, `${name}: an origin that differs only in punctuation`);
+		}
+		const headers = { ...upgradeHeaders, Host: customHost, Origin: 'null', Cookie: `null-hdb-session=${id}` };
+		strictEqual(await statusFor(ctx.harper.httpURL, HMR_PATH, headers), 401, 'an opaque origin has none');
+	});
+
+	test('the HMR WebSocket goes by the first session cookie whose session exists', async () => {
+		const Origin = `http://${customHost}`;
+		const live = sessionIdOf(await logIn(ctx, Origin));
+		const signedOut = await logIn(ctx, Origin);
+		await logOut(ctx, Origin, signedOut);
+		const upgrade = (id: string) => {
+			const Cookie = `${cookieName}=${id}; ${earlierCookieName}=${live}`;
+			return statusFor(ctx.harper.httpURL, HMR_PATH, { ...upgradeHeaders, Host: customHost, Origin, Cookie });
+		};
+		strictEqual(await upgrade('none'), 101, 'the first is left over from another Harper on this host and port');
+		strictEqual(await upgrade(sessionIdOf(signedOut)), 401, 'the first was signed out');
+	});
 });
 
 /**
@@ -185,6 +239,22 @@ suite('harper dev without `static`: Harper authenticates a request before the pl
 	});
 
 	credentialTests(ctx);
+
+	test('a session Harper resolved is accepted on a custom hostname, from its own origin only', async () => {
+		const Origin = `http://${customHost}`;
+		const Cookie = await logIn(ctx, Origin);
+		const get = (headers: Record<string, string>) =>
+			statusFor(ctx.harper.httpURL, '/@vite/client', { Host: customHost, ...headers });
+		strictEqual(await get({ Cookie }), 200, 'no Origin, as when a page is opened');
+		strictEqual(await get({ Cookie, Origin }), 200, 'its own origin');
+		strictEqual(await get({ Cookie, Origin: 'http://other.example.com' }), 401, 'another origin');
+		strictEqual(await get({ Cookie, Origin: namesake }), 401, 'an origin that differs only in punctuation');
+		strictEqual(await get({ Cookie, ...noReferrerForm }), 200, 'its own page with a no-referrer policy');
+		strictEqual(await get({ Cookie, ...noReferrerForm, 'Sec-Fetch-Site': 'cross-site' }), 401, 'an opaque origin');
+		const shared = `null-hdb-session=${sessionIdOf(Cookie)}`;
+		strictEqual(await get({ Cookie: shared, Origin: 'null' }), 401, 'a cookie named null');
+		strictEqual(await get({ Cookie: Cookie.replace(/=.*/, '=none') }), 401, 'a session that does not exist');
+	});
 
 	test('a token Harper verified is accepted on a custom hostname', async () => {
 		const response = await fetch(ctx.harper.operationsAPIURL, {
