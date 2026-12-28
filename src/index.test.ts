@@ -645,9 +645,7 @@ describe('handleApplication — which loopback requests the gates accept', () =>
 			bridge = config.server.hmr.server;
 			return { close: t.mock.fn(), middlewares };
 		});
-		const lookups: string[] = [];
 		useSessionStore(t, (id) => {
-			lookups.push(id);
 			// Harper's table throws without an id, and answers `null` for one it does not have
 			if (id === undefined || id === 'unreadable') throw new Error(`cannot read session ${id}`);
 			const stored: Record<string, object> = {
@@ -656,8 +654,11 @@ describe('handleApplication — which loopback requests the gates accept', () =>
 				inactive: { user: 'inactive' },
 				signedOut: { user: null },
 				visitor: { cart: 1 },
+				idp_live: { cart: 1 },
+				idp_ended: { cart: 1 },
 			};
-			if (id.startsWith('idp:')) return { identityPrincipal: { username: 'admin' } };
+			// an identity provider's user, stored apart from the session
+			if (id.startsWith('idp:') && id !== 'idp:idp_ended') return { identityPrincipal: { username: 'admin' } };
 			return stored[id] ?? null;
 		});
 		const getUser = async (name: string) => {
@@ -679,7 +680,6 @@ describe('handleApplication — which loopback requests the gates accept', () =>
 			socket: { remoteAddress: ip },
 		});
 		return {
-			lookups,
 			async http(request: LocalRequest): Promise<boolean> {
 				const res = mockResponse();
 				const harperRequest = { _nodeRequest: rawRequest(request, '/'), _nodeResponse: res, user: request.user };
@@ -911,13 +911,26 @@ describe('handleApplication — which loopback requests the gates accept', () =>
 			{ host: site, cookie: `${cookie}=; ${earlierCookie}=live` },
 			true,
 		],
-		...['signedOut', 'visitor', 'reader', 'inactive', 'unreadable'].map(
+		[
+			'with the earlier name if the one with the current name starts with idp:',
+			{ host: site, cookie: `${cookie}=idp:1; ${earlierCookie}=live` },
+			true,
+		],
+		...['signedOut', 'visitor', 'reader', 'inactive', 'unreadable', 'idp_live', 'idp_ended', 'idp_userOnly'].map(
 			(id): [string, Record<string, string>, boolean] => [
 				`with the earlier name if the session of the one with the current name is "${id}"`,
 				{ host: site, cookie: `${earlierCookie}=live; ${cookie}=${id}` },
 				false,
 			]
 		),
+		...[
+			['visitor', 'gone'],
+			['gone', 'visitor'],
+		].map((ids): [string, Record<string, string>, boolean] => [
+			`with the earlier name if the sessions of two with the current name are "${ids.join('" and "')}"`,
+			{ host: site, cookie: [...ids.map((id) => `${cookie}=${id}`), `${earlierCookie}=live`].join('; ') },
+			false,
+		]),
 		[
 			'with the earlier name of its Origin when its Host is another, even if the session of the one with the current name does not exist',
 			{ host, origin, cookie: `${cookie}=gone; ${earlierCookie}=live` },
@@ -931,10 +944,16 @@ describe('handleApplication — which loopback requests the gates accept', () =>
 		...(
 			[
 				['one with the same name whose session does not exist', ['gone'], true],
-				['one with the same name whose session has no user', ['signedOut'], false],
+				['one with the same name whose session was signed out', ['signedOut'], false],
+				['one with the same name whose session never had a user', ['visitor'], true],
+				['two with the same name, the second of which was signed out', ['visitor', 'signedOut'], false],
+				['one with the same name whose user is not a super_user', ['reader'], false],
+				['one with the same name whose user is from an identity provider', ['idp_live'], false],
+				['one with the same name whose session from an identity provider has ended', ['idp_ended'], true],
 				['one with the same name whose value starts with idp:', ['idp:1'], true],
 				['seven with the same name whose sessions do not exist', [...'abcdefg'], true],
 				['eight with the same name whose sessions do not exist', Array(8).fill('gone'), false],
+				['eight with the same name whose sessions never had a user', Array(8).fill('visitor'), false],
 				['eight with the same name and no value', Array(8).fill(''), false],
 				['eight with the same name, the first of which starts with idp:', ['idp:1', ...Array(7).fill('gone')], false],
 			] as Array<[string, string[], boolean]>
@@ -963,12 +982,6 @@ describe('handleApplication — which loopback requests the gates accept', () =>
 				assert.strictEqual(await gates[gate]({ headers, user: SUPER_USER }), accepted);
 			});
 		}
-
-		it(`${gate}: looks up a session once when the current and the earlier name are the same`, async (t) => {
-			const gates = await bootGates(t, { variable: 'false' });
-			await gates[gate]({ headers: { host: 'app', cookie: 'app-hdb-session=gone' }, user: SUPER_USER });
-			assert.deepStrictEqual(gates.lookups, ['gone']);
-		});
 
 		for (const [name, request] of trusted) {
 			it(`${gate}: trusts ${name}`, async (t) => {

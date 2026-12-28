@@ -117,15 +117,19 @@ function credentialTests(ctx: StartedHarperTestContext) {
 	}
 }
 
+function sessionCookieOf(response: Response): string {
+	const cookie = response.headers.get('set-cookie')?.split(';')[0] ?? '';
+	ok(cookie.includes('hdb-session='), 'the response sets a session cookie');
+	return cookie;
+}
+
 async function logIn(ctx: StartedHarperTestContext, origin: string): Promise<string> {
 	const login = await fetch(ctx.harper.operationsAPIURL, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json', 'Origin': origin },
 		body: JSON.stringify({ operation: 'login', ...ctx.harper.admin }),
 	});
-	const cookie = login.headers.get('set-cookie')?.split(';')[0] ?? '';
-	ok(cookie.includes('hdb-session='), 'logging in sets a session cookie');
-	return cookie;
+	return sessionCookieOf(login);
 }
 
 async function logOut(ctx: StartedHarperTestContext, origin: string, cookie: string): Promise<void> {
@@ -197,17 +201,24 @@ suite('harper dev: server-renders with HMR over HTTP, and falls through to Harpe
 		strictEqual(await statusFor(ctx.harper.httpURL, HMR_PATH, headers), 401, 'an opaque origin has none');
 	});
 
-	test('the HMR WebSocket goes by the first session cookie whose session exists', async () => {
+	test('the HMR WebSocket chooses between two session cookies as Harper does', async () => {
 		const Origin = `http://${customHost}`;
 		const live = sessionIdOf(await logIn(ctx, Origin));
 		const signedOut = await logIn(ctx, Origin);
 		await logOut(ctx, Origin, signedOut);
-		const upgrade = (id: string) => {
-			const Cookie = `${cookieName}=${id}; ${earlierCookieName}=${live}`;
-			return statusFor(ctx.harper.httpURL, HMR_PATH, { ...upgradeHeaders, Host: customHost, Origin, Cookie });
-		};
-		strictEqual(await upgrade('none'), 101, 'the first is left over from another Harper on this host and port');
-		strictEqual(await upgrade(sessionIdOf(signedOut)), 401, 'the first was signed out');
+		const visit = await fetch(`${ctx.harper.httpURL}/Visits/`, { method: 'POST', body: '{}' });
+		for (const [first, id, sameName, earlierName] of [
+			['is left over from another Harper on this host and port', 'none', 101, 101],
+			['was signed out', sessionIdOf(signedOut), 401, 401],
+			['never had a user', sessionIdOf(sessionCookieOf(visit)), 101, 401],
+		] as Array<[string, string, number, number]>) {
+			const upgrade = (secondName: string) => {
+				const Cookie = `${cookieName}=${id}; ${secondName}=${live}`;
+				return statusFor(ctx.harper.httpURL, HMR_PATH, { ...upgradeHeaders, Host: customHost, Origin, Cookie });
+			};
+			strictEqual(await upgrade(cookieName), sameName, `the first ${first}`);
+			strictEqual(await upgrade(earlierCookieName), earlierName, `the first ${first}, the second has the earlier name`);
+		}
 	});
 });
 

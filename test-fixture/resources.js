@@ -23,3 +23,14 @@ export class Build extends Resource {
 		return precomputed;
 	}
 }
+
+/** Counts visits in the session, which a visitor has without signing in. */
+export class Visits extends Resource {
+	static loadAsInstance = false;
+	async post() {
+		const { session } = this.getContext();
+		const visits = (session.visits ?? 0) + 1;
+		await session.update({ ...session, visits });
+		return { visits };
+	}
+}

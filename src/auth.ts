@@ -223,11 +223,10 @@ async function authenticateSessionCookie(scope: Scope, req: any): Promise<User |
 	if (typeof sessionStore?.get !== 'function') return undefined;
 
 	try {
-		for (const id of new Set(sessionIds(req?.headers ?? {}))) {
-			const session = await sessionStore.get(id);
-			// There is none if the cookie comes from another Harper on this host and port, or if the session has expired or
-			// been deleted. One that was signed out still exists, without a user (until `authentication.cookie.expires`
-			// removes it, if that is set), so it ends the search.
+		for (const ids of sessionIds(req?.headers ?? {})) {
+			const session = await findSession(sessionStore, ids);
+			// There is none if the cookies come from another Harper on this host and port, or if their sessions have expired
+			// or been deleted. One without a user ends the search, because Harper goes by it as well.
 			if (!session) continue;
 			const username = session.user;
 			if (typeof username !== 'string' || username.length === 0) return undefined;
@@ -240,28 +239,47 @@ async function authenticateSessionCookie(scope: Scope, req: any): Promise<User |
 }
 
 /**
- * The session ids from the cookies that belong to the request's own site: the `Origin` it states, or else its host.
- * Harper puts the site in the cookie's name (e.g. `localhost%3A9926-hdb-session`). A browser can hold several cookies of
- * one name, for example after `authentication.cookie.domains` changed, and sends the oldest first.
+ * The session that counts when a browser holds several cookies of one name, for example after
+ * `authentication.cookie.domains` changed: the first with a `user` attribute, or else the first that is stored. Signing
+ * out sets `user` to `null`, which counts, so the sign-out holds. The attribute is missing if nobody signed in, or if a
+ * late update stored an ended session again.
  *
- * Keep the name in step with `sessionCookiePrefix` in Harper's `security/sessionCookie.ts`, and the rest with the session
- * lookup in `authentication` in its `security/auth.ts`.
+ * Keep this and `sessionIds` in step with the session lookup in `authentication` in Harper's `security/auth.ts`.
  */
-function sessionIds(headers: Record<string, any>): string[] {
+async function findSession(sessionStore: any, ids: string[]): Promise<any> {
+	let first: any;
+	for (const id of ids) {
+		const session = await sessionStore.get(id);
+		if (session?.user !== undefined) return session;
+		// an identity provider's session has its user, who is never a super_user, in a row of its own
+		if (id.startsWith('idp_') && (await sessionStore.get(`idp:${id}`))) return session ?? {};
+		first ??= session;
+	}
+	return first;
+}
+
+/**
+ * The session ids from the cookies that belong to the request's own site, a list for each name such a cookie can have.
+ * The site is the `Origin` the request states, or else its host. Harper puts it in the cookie's name (e.g.
+ * `localhost%3A9926-hdb-session`). A browser sends the oldest cookie of a name first.
+ *
+ * Keep the name in step with `sessionCookiePrefix` in Harper's `security/sessionCookie.ts`.
+ */
+function sessionIds(headers: Record<string, any>): string[][] {
 	const stated = statedOrigin(headers);
 	// `null` names no site, so no session belongs to it
 	if (stated === 'null') return [];
 	// HTTP/2 sends `:authority` in place of `Host`
 	const host: string | undefined = headers[':authority'] ?? headers.host;
 	const origin = stated || host;
-	if (!origin) return cookieIds(headers.cookie, 'hdb-session');
+	if (!origin) return [cookieIds(headers.cookie, 'hdb-session')];
 	const site = origin.replace(/^https?:\/\//, '');
 	const current = cookieIds(headers.cookie, `${encodeURIComponent(site).replace(/_/g, '%5F')}-hdb-session`);
 	// Harper 5.5.0-beta.1 and the releases before it only replace the first non-word character with `_` (e.g.
 	// `localhost_9926-hdb-session`), which gives some sites the same name. So a cookie with such a name is read only for
 	// the host the request was sent to. Of several, those releases only read the first.
-	if (site !== host) return current;
-	return [...current, ...cookieIds(headers.cookie, `${site.replace(/\W/, '_')}-hdb-session`, 1)];
+	if (site !== host) return [current];
+	return [current, cookieIds(headers.cookie, `${site.replace(/\W/, '_')}-hdb-session`, 1)];
 }
 
 /** Splits the header as Harper does, so that both read the same cookies. */
