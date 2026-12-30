@@ -2,6 +2,15 @@ import { databases, type Scope, type User } from 'harper';
 import type { Middleware } from './http.ts';
 import { isDevMode } from './options.ts';
 
+const LOOPBACK = String.raw`(?:(?:[\w-]+\.)*localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?`;
+// Node's HTTP/2 client leaves out the brackets
+const LOOPBACK_HOST = new RegExp(String.raw`^(?:${LOOPBACK}|::1(?::\d+)?)$`, 'i');
+const LOOPBACK_ORIGIN = new RegExp(`^https?://${LOOPBACK}$`, 'i');
+const SAME_SITE = /^(?:same-origin|same-site|none)$/;
+
+/** How many session cookies of one name Harper looks up, in the releases after 5.5.0-beta.1. */
+const MAX_SESSION_COOKIES = 8;
+
 /**
  * Harper's canonical "is this a super_user" check. Matches how Harper itself gates privileged paths
  * (e.g. impersonation, token minting): the resolved user carries `role.permission.super_user === true`.
@@ -11,32 +20,31 @@ export function isSuperUser(user: User | undefined): boolean {
 }
 
 /**
- * A Connect middleware that restricts the chain behind it (the Vite dev server) to Harper `super_user`s,
- * authenticated via HTTP Basic auth. It runs the check itself against Harper's APIs:
+ * A Connect middleware that restricts the chain behind it (the Vite dev server) to Harper `super_user`s. A request
+ * passes when one of these holds:
  *
- * - A super_user Harper already resolved (`req.user`, bridged onto the node request by `registerHttp` —
- *   e.g. an authenticated admin) passes straight through.
- * - A loopback peer under `authorizeLocal` (the default in `harper dev`) also passes, authorized here the
- *   same way the HMR WebSocket gate does it (`isUpgradeAuthorized`): Harper applies `authorizeLocal` to
- *   MQTT (and its Bun HTTP inject path) but NOT the Node HTTP middleware layer this runs in, so `req.user`
- *   is unset for a plain loopback `harper dev` request — we trust the real socket peer ourselves rather
- *   than relying on Harper to pre-set it. So local development passes straight through with no prompt.
- * - Otherwise we validate an `Authorization: Basic` header directly with `server.authenticateUser` and, on
- *   failure, reply `401` with a `WWW-Authenticate: Basic` header so a browser prompts for credentials.
+ * - It is a local request while Harper's `authorizeLocal` is on: a loopback socket peer AND headers that name only
+ *   this machine (see `isSentLocally`). Development on `localhost` then passes with no prompt. Any other hostname or
+ *   origin needs credentials.
+ * - Harper already resolved a super_user from its credentials (`req.user`, bridged onto the node request by
+ *   `registerHttp`; see `hasSuperUser`). The app's other handlers decide whether Harper's authentication runs before
+ *   this or after it, so `req.user` can also be unset for a request that has credentials.
+ * - It has an `Authorization: Basic` header that checks out here.
  *
- * NOTE: this guards the HTTP surface — the Vite dev server's asset, module-transform and `/@fs/`
- * (arbitrary file read) endpoints, which is the dangerous part. Vite's HMR *WebSocket* runs on its own
- * port and is not routed through here; keep it bound to localhost (or otherwise unexposed) in any
- * non-local deployment.
+ * Otherwise the reply is a `401` with a `WWW-Authenticate: Basic` header, so a browser prompts for credentials.
+ *
+ * This guards the HTTP surface: the Vite dev server's asset, module-transform and `/@fs/` (arbitrary file read)
+ * endpoints. `isUpgradeAuthorized` guards the HMR WebSocket.
  */
 export function superUserAuth(scope: Scope, realm: string): Middleware {
+	// read once, as Harper does: it doesn't follow a config that is reloaded later
+	const authorizeLocalOff = isAuthorizeLocalOff(scope);
 	return (req, res, next) => {
-		// Fast path: a super_user Harper already resolved (any scheme), or a loopback peer under
-		// authorizeLocal — authorized here the same way the HMR WebSocket gate is (see isUpgradeAuthorized),
-		// because Harper doesn't resolve authorizeLocal for the Node HTTP middleware layer this runs in.
-		if (isSuperUser(req.user) || authorizeLocalAllows(req)) return next();
+		if (authorizeLocalAllows(scope, req) || hasSuperUser(scope, req, authorizeLocalOff)) return next();
 
 		authenticateBasic(scope, req)
+			// a session only confirms the user Harper resolved; on its own it is no substitute for Basic here
+			.then((user) => user ?? (isSuperUser(req.user) ? authenticateSessionCookie(scope, req) : undefined))
 			.then((user) => {
 				if (isSuperUser(user)) {
 					req.user = user; // surface the authenticated user to the rest of the chain
@@ -46,6 +54,23 @@ export function superUserAuth(scope: Scope, realm: string): Middleware {
 			})
 			.catch(next);
 	};
+}
+
+/**
+ * Whether the super_user Harper resolved for this request (`req.user`) counts without a further check. Harper also
+ * resolves one under `authorizeLocal`, and its version decides which loopback requests that covers. Such a user looks
+ * like any other, so unless Harper has the setting off, one counts on loopback only when the request is local by this
+ * plugin's rule too, or has an `Authorization` header, which Harper checks instead. A session cookie or a client
+ * certificate doesn't rule `authorizeLocal` out: Harper falls back to it when they don't lead to a user.
+ */
+function hasSuperUser(scope: Scope, req: any, authorizeLocalOff: boolean): boolean {
+	if (!isSuperUser(req.user)) return false;
+	if (authorizeLocalOff || req.headers?.authorization) return true;
+	// turning the trust off has to work here even if Harper resolved a user regardless
+	if (isLocalRequest(req) && authorizeLocalSetting(scope) !== false) return true;
+	// every address `authorizeLocal` covers in some version of Harper, which is more than `isLocalPeerAddress` accepts
+	const address: string = req.socket?.remoteAddress ?? '';
+	return address !== '::1' && !address.includes('127.0.0.');
 }
 
 /** Validate an `Authorization: Basic` header against Harper's user store; `undefined` when absent/invalid. */
@@ -80,12 +105,13 @@ async function authenticateBasic(scope: Scope, req: any): Promise<User | undefin
  * chain — `req.user` is unset here — so we authorize the raw upgrade ourselves, from the three signals a real
  * client carries on a same-origin upgrade, cheapest first:
  *
- *   1. A loopback peer under `authorizeLocal` — mirrors how Harper trusts localhost for the HTTP surface, so
+ *   1. A local request under `authorizeLocal` — mirrors how Harper trusts localhost for the HTTP surface, so
  *      plain `harper dev` works with no prompt (the upgrade carries neither a Basic header nor a cookie, and
- *      `authorizeLocal` sets no cookie). We trust the real socket peer, not a spoofable `X-Forwarded-For`.
- *   2. An `Authorization: Basic` header, validated exactly like the HTTP gate. Browsers seldom attach this to
- *      a WebSocket handshake, but CLI clients (and some browsers) do.
- *   3. The `hdb-session` cookie Harper sets after any successful login (sessions are on by default). Cookies
+ *      `authorizeLocal` sets no cookie). The real socket peer must be loopback (not a spoofable
+ *      `X-Forwarded-For`) and the headers must name only this machine (see `isSentLocally`).
+ *   2. An `Authorization: Basic` header, validated exactly like the HTTP gate. CLI clients attach it to the
+ *      handshake, and so does Chrome once its user has answered the HTTP gate's prompt.
+ *   3. The `hdb-session` cookie Harper sets for an origin after a login there (sessions are on by default). Cookies
  *      ARE reliably sent on a same-origin upgrade, so this is the path that carries a logged-in admin's
  *      identity from the page to a remotely-exposed HMR socket.
  *
@@ -93,74 +119,176 @@ async function authenticateBasic(scope: Scope, req: any): Promise<User | undefin
  * refused), never an unauthenticated pass.
  */
 export async function isUpgradeAuthorized(scope: Scope, req: any): Promise<boolean> {
-	if (authorizeLocalAllows(req)) return true;
+	if (authorizeLocalAllows(scope, req)) return true;
 	if (isSuperUser(await authenticateBasic(scope, req))) return true;
 	if (isSuperUser(await authenticateSessionCookie(scope, req))) return true;
 	return false;
 }
 
-/** True when the upgrade's real socket peer is loopback and Harper's `authorizeLocal` trust is in effect. */
-function authorizeLocalAllows(req: any): boolean {
-	if (!authorizeLocalEnabled()) return false;
-	const ip = req?.socket?.remoteAddress ?? '';
-	// Match Harper's own loopback test (covers `127.0.0.1`, IPv4-mapped `::ffff:127.0.0.1`, and IPv6 `::1`).
-	return ip.includes('127.0.0.') || ip === '::1';
+function authorizeLocalAllows(scope: Scope, req: any): boolean {
+	return (authorizeLocalSetting(scope) ?? isDevMode()) && isLocalRequest(req);
+}
+
+function isLocalRequest(req: any): boolean {
+	return isLocalPeerAddress(req?.socket?.remoteAddress) && isSentLocally(req.method, req.headers ?? {});
+}
+
+/** Anchored at the start, never a substring match: IPv4-compatible `::127.0.0.1` is not loopback. */
+function isLocalPeerAddress(address: string | undefined): boolean {
+	if (!address) return false;
+	return address === '::1' || address.startsWith('127.0.0.') || address.startsWith('::ffff:127.0.0.');
 }
 
 /**
- * Mirror the env-visible part of Harper's `authorizeLocal` resolution: an explicit `AUTHENTICATION_AUTHORIZELOCAL`
- * override wins, otherwise it defaults to dev mode (what `harper dev` sets). Harper also consults its config
- * file, which a plugin can't read here — so a config-file-only override isn't reflected; document accordingly.
+ * Whether the headers of a loopback request name nothing but this machine. Clients that are not browsers send neither
+ * `Origin` nor `Sec-Fetch-Site`, and name loopback in `Host`.
+ *
+ * Keep this and `statedOrigin` in step with `nonLocalHeader` and `statedOrigin` in Harper's
+ * `security/localTrust.ts`. They are copies because the plugin also runs on Harper versions that don't have them.
  */
-function authorizeLocalEnabled(): boolean {
-	const explicit = process.env.AUTHENTICATION_AUTHORIZELOCAL;
-	if (explicit != null) return explicit !== 'false' && explicit !== '0' && explicit !== '';
-	return isDevMode();
+function isSentLocally(method: string | undefined, headers: Record<string, any>): boolean {
+	// a custom hostname does not count, even if it resolves to this machine
+	const authority = headers[':authority'];
+	if (authority !== undefined && !LOOPBACK_HOST.test(authority)) return false;
+	const host = headers.host;
+	if (host !== undefined && !LOOPBACK_HOST.test(host)) return false;
+	const origin = statedOrigin(headers);
+	// any port, so that a separate frontend dev server keeps working
+	if (origin !== undefined) return LOOPBACK_ORIGIN.test(origin);
+	const site = headers['sec-fetch-site'];
+	if (site === undefined || SAME_SITE.test(site)) return true;
+	// following a link to a local page is allowed, as it is for a SameSite=Lax cookie
+	return method === 'GET' && headers['sec-fetch-mode'] === 'navigate' && headers['sec-fetch-dest'] === 'document';
 }
 
 /**
- * Resolve the user named by a Harper `hdb-session` cookie on the request, or `undefined`. Harper stores
- * sessions in `system.hdb_session` keyed by the id carried in the cookie; the cookie NAME is origin-prefixed
- * (e.g. `localhost_9926-hdb-session`), so we match any cookie whose name ends in `hdb-session` rather than
- * reconstructing Harper's exact prefix. Resolving a user from a session id needs no password — the id is the
- * proof — which is why this uses `getUser` (and why `authenticateBasic`, validating a password, must not).
+ * The `Origin` a request states, or undefined if it states none. `null` counts as none when the browser marks the
+ * request as same-origin: a form on a page with a `no-referrer` policy sends that to its own server. A page without an
+ * origin sends `null` as well, but it is never same-origin.
+ */
+function statedOrigin(headers: Record<string, any>): string | undefined {
+	return headers.origin === 'null' && headers['sec-fetch-site'] === 'same-origin' ? undefined : headers.origin;
+}
+
+/**
+ * Harper's `authorizeLocal` setting, or undefined if it is not set and dev mode decides. Harper writes the
+ * `AUTHENTICATION_AUTHORIZELOCAL` variable to its config when it starts, so that is where a `true` is read. A `true` that
+ * is only in the variable comes from an app's `.env` file, which must not override the config.
+ */
+function authorizeLocalSetting(scope: Scope): boolean | undefined {
+	const isOff = (setting: unknown) => ['false', '0', ''].includes(String(setting).trim().toLowerCase());
+	if (isOff(process.env.AUTHENTICATION_AUTHORIZELOCAL)) return false;
+	const setting = authenticationConfig(scope, 'authorizeLocal') ?? undefined;
+	return setting === undefined ? undefined : !isOff(setting);
+}
+
+/**
+ * Whether `authorizeLocal` is off in every version of Harper that has this configuration. They all follow a `false` in
+ * the config, but older ones read any value of the variable as on, and all of them read a quoted 'false' that way.
+ */
+function isAuthorizeLocalOff(scope: Scope): boolean {
+	const variable = process.env.AUTHENTICATION_AUTHORIZELOCAL;
+	return variable === undefined && authenticationConfig(scope, 'authorizeLocal') === false;
+}
+
+/**
+ * A setting from the `authentication` section of Harper's config. Harper finds one by its path in lower case, joined
+ * with `_`, so other spellings of the keys count as well, and the last one in the file wins.
+ */
+function authenticationConfig(scope: Scope, name: 'authorizeLocal' | 'enableSessions'): unknown {
+	const find = (section: unknown, path: string): unknown[] =>
+		Object.entries(section ?? {}).flatMap(([key, value]) => {
+			const start = key.toLowerCase();
+			if (start === path) return [value];
+			return path.startsWith(`${start}_`) ? find(value, path.slice(start.length + 1)) : [];
+		});
+	// `config` is documented by Harper as its parsed config, but missing from its types
+	return find((scope.server as any)?.config, `authentication_${name}`.toLowerCase()).at(-1);
+}
+
+/**
+ * Resolve the user named by the request's Harper `hdb-session` cookie, or `undefined`. Harper stores sessions in
+ * `system.hdb_session` keyed by the id carried in the cookie. Resolving a user from a session id needs no
+ * password — the id is the proof — which is why this uses `getUser` (and why `authenticateBasic`, validating a
+ * password, must not).
  */
 async function authenticateSessionCookie(scope: Scope, req: any): Promise<User | undefined> {
-	const cookieHeader = req?.headers?.cookie;
-	if (typeof cookieHeader !== 'string' || cookieHeader.length === 0) return undefined;
+	// Harper ignores the cookie as well then, but keeps the sessions it had already issued in its table. A quoted 'false'
+	// does not turn sessions off there either.
+	if (authenticationConfig(scope, 'enableSessions') === false) return undefined;
 
 	// `system.hdb_session` is an internal Harper table; feature-detect it so this stays a no-op outside Harper
 	// (unit tests) or on a host that doesn't expose it.
 	const sessionStore = (databases as any)?.system?.hdb_session;
 	if (typeof sessionStore?.get !== 'function') return undefined;
 
-	for (const id of sessionIds(cookieHeader)) {
-		try {
-			const session = await sessionStore.get(id);
-			const username = session?.user;
-			if (typeof username !== 'string' || username.length === 0) continue;
-			const user = await scope.server?.getUser?.(username, null, req);
-			if (isSuperUser(user)) return user;
-		} catch {
-			// Unreadable session / store error — try the next candidate, else fall through to undefined.
+	try {
+		for (const ids of sessionIds(req?.headers ?? {})) {
+			const session = await findSession(sessionStore, ids);
+			// There is none if the cookies come from another Harper on this host and port, or if their sessions have expired
+			// or been deleted. One without a user ends the search, because Harper goes by it as well.
+			if (!session) continue;
+			const username = session.user;
+			if (typeof username !== 'string' || username.length === 0) return undefined;
+			return await scope.server?.getUser?.(username, null, req);
 		}
+		return undefined;
+	} catch {
+		return undefined;
 	}
-	return undefined;
 }
 
-/** Session ids from every `*hdb-session` cookie in a Cookie header (a request can carry more than one). */
-function sessionIds(cookieHeader: string): string[] {
-	const ids: string[] = [];
-	for (const pair of cookieHeader.split(/;\s*/)) {
-		const eq = pair.indexOf('=');
-		if (eq === -1) continue;
-		const name = pair.slice(0, eq).trim();
-		if (name === 'hdb-session' || name.endsWith('-hdb-session')) {
-			const value = pair.slice(eq + 1).trim();
-			if (value) ids.push(value);
-		}
+/**
+ * The session that counts when a browser holds several cookies of one name, for example after
+ * `authentication.cookie.domains` changed: the first with a `user` attribute, or else the first that is stored. Signing
+ * out sets `user` to `null`, which counts, so the sign-out holds. The attribute is missing if nobody signed in, or if a
+ * late update stored an ended session again.
+ *
+ * Keep this and `sessionIds` in step with the session lookup in `authentication` in Harper's `security/auth.ts`.
+ */
+async function findSession(sessionStore: any, ids: string[]): Promise<any> {
+	let first: any;
+	for (const id of ids) {
+		const session = await sessionStore.get(id);
+		if (session?.user !== undefined) return session;
+		// an identity provider's session has its user, who is never a super_user, in a row of its own
+		if (id.startsWith('idp_') && (await sessionStore.get(`idp:${id}`))) return session ?? {};
+		first ??= session;
 	}
-	return ids;
+	return first;
+}
+
+/**
+ * The session ids from the cookies that belong to the request's own site, a list for each name such a cookie can have.
+ * The site is the `Origin` the request states, or else its host. Harper puts it in the cookie's name (e.g.
+ * `localhost%3A9926-hdb-session`). A browser sends the oldest cookie of a name first.
+ *
+ * Keep the name in step with `sessionCookiePrefix` in Harper's `security/sessionCookie.ts`.
+ */
+function sessionIds(headers: Record<string, any>): string[][] {
+	const stated = statedOrigin(headers);
+	// `null` names no site, so no session belongs to it
+	if (stated === 'null') return [];
+	// HTTP/2 sends `:authority` in place of `Host`
+	const host: string | undefined = headers[':authority'] ?? headers.host;
+	const origin = stated || host;
+	if (!origin) return [cookieIds(headers.cookie, 'hdb-session')];
+	const site = origin.replace(/^https?:\/\//, '');
+	const current = cookieIds(headers.cookie, `${encodeURIComponent(site).replace(/_/g, '%5F')}-hdb-session`);
+	// Harper 5.5.0-beta.1 and the releases before it only replace the first non-word character with `_` (e.g.
+	// `localhost_9926-hdb-session`), which gives some sites the same name. So a cookie with such a name is read only for
+	// the host the request was sent to. Of several, those releases only read the first.
+	if (site !== host) return [current];
+	return [current, cookieIds(headers.cookie, `${site.replace(/\W/, '_')}-hdb-session`, 1)];
+}
+
+/** Splits the header as Harper does, so that both read the same cookies. */
+function cookieIds(header: unknown, name: string, limit = MAX_SESSION_COOKIES): string[] {
+	if (typeof header !== 'string') return [];
+	const pairs = header.split(/;\s+/).filter((cookie) => cookie.startsWith(`${name}=`));
+	const ids = pairs.slice(0, limit).map((pair) => pair.slice(name.length + 1).split(';', 1)[0]);
+	// a key that starts with `idp:` holds a user from an identity provider, not a session
+	return ids.filter((id) => !id.startsWith('idp:'));
 }
 
 /** Send a `401` asking the browser to collect Basic credentials. */

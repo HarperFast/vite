@@ -11,6 +11,7 @@
  */
 import { suite, test, before, after } from 'node:test';
 import { ok, strictEqual } from 'node:assert/strict';
+import { request as httpRequest } from 'node:http';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, platform, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -61,6 +62,87 @@ async function waitForHtml(url: string, text: string, attempts = 60): Promise<st
 	throw new Error(`timed out waiting for ${JSON.stringify(text)} at ${url}`);
 }
 
+/** GET `path` with exactly these headers (`fetch` won't send a chosen `Host`); the status, or 101 for a WebSocket. */
+function statusFor(baseURL: string, path: string, headers: Record<string, string>): Promise<number | undefined> {
+	return new Promise((resolve, reject) => {
+		const request = httpRequest(new URL(path, baseURL), { headers }, (response) => {
+			response.resume();
+			resolve(response.statusCode);
+		});
+		request.on('upgrade', (response, socket) => {
+			socket.destroy();
+			resolve(response.statusCode);
+		});
+		request.on('error', reject);
+		request.end();
+	});
+}
+
+const customHost = 'app.example.com:9926';
+// Harper 5.5.0-beta.1 and the releases before it give the session cookies of both the same name.
+const namesake = 'http://app-example.com:9926';
+// Harper sets a cookie with one of these names for `customHost`; which one depends on its version
+const cookieName = 'app.example.com%3A9926-hdb-session';
+const earlierCookieName = 'app_example.com:9926-hdb-session';
+const noReferrerForm = { 'Origin': 'null', 'Sec-Fetch-Site': 'same-origin' };
+
+const upgradeHeaders = {
+	'Connection': 'Upgrade',
+	'Upgrade': 'websocket',
+	'Sec-WebSocket-Version': '13',
+	'Sec-WebSocket-Key': Buffer.from('0123456789abcdef').toString('base64'),
+	// Vite asks a `vite-hmr` socket that has an `Origin` for a token of its own; a ping only has to pass the gate
+	'Sec-WebSocket-Protocol': 'vite-ping',
+};
+
+/** The answers must not depend on whether Harper's own authentication or the plugin's handler runs first. */
+function credentialTests(ctx: StartedHarperTestContext) {
+	const localhost = 'localhost:9926';
+	for (const [name, headers, trusted] of [
+		['a separate dev server on localhost', { Host: localhost, Origin: 'http://localhost:5173' }, true],
+		['another origin', { Host: localhost, Origin: 'https://app.example.com' }, false],
+		['a page with a no-referrer policy on localhost', { Host: localhost, ...noReferrerForm }, true],
+		[
+			'a page with a no-referrer policy on another port',
+			{ 'Host': localhost, ...noReferrerForm, 'Sec-Fetch-Site': 'same-site' },
+			false,
+		],
+		['a custom hostname', { Host: customHost }, false],
+	] as Array<[string, Record<string, string>, boolean]>) {
+		test(`${name} ${trusted ? 'needs no' : 'needs'} credentials`, async () => {
+			strictEqual(await statusFor(ctx.harper.httpURL, '/@vite/client', headers), trusted ? 200 : 401, 'HTTP');
+			const upgrade = await statusFor(ctx.harper.httpURL, HMR_PATH, { ...headers, ...upgradeHeaders });
+			strictEqual(upgrade, trusted ? 101 : 401, 'HMR WebSocket');
+		});
+	}
+}
+
+function sessionCookieOf(response: Response): string {
+	const cookie = response.headers.get('set-cookie')?.split(';')[0] ?? '';
+	ok(cookie.includes('hdb-session='), 'the response sets a session cookie');
+	return cookie;
+}
+
+async function logIn(ctx: StartedHarperTestContext, origin: string): Promise<string> {
+	const login = await fetch(ctx.harper.operationsAPIURL, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json', 'Origin': origin },
+		body: JSON.stringify({ operation: 'login', ...ctx.harper.admin }),
+	});
+	return sessionCookieOf(login);
+}
+
+async function logOut(ctx: StartedHarperTestContext, origin: string, cookie: string): Promise<void> {
+	const logout = await fetch(ctx.harper.operationsAPIURL, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json', 'Origin': origin, 'Cookie': cookie },
+		body: JSON.stringify({ operation: 'logout' }),
+	});
+	strictEqual(logout.status, 200, 'logging out');
+}
+
+const sessionIdOf = (cookie: string) => cookie.slice(cookie.indexOf('=') + 1);
+
 suite('harper dev: server-renders with HMR over HTTP, and falls through to Harper resources', () => {
 	// `setupHarperWithFixture` populates `ctx.harper` in place; it's fully set by the time any test runs.
 	const ctx = {} as StartedHarperTestContext;
@@ -69,7 +151,7 @@ suite('harper dev: server-renders with HMR over HTTP, and falls through to Harpe
 	after(() => teardownHarper(ctx));
 
 	test('HTML navigations are server-rendered, with the Vite HMR client injected', async () => {
-		// Harper auto-authorizes loopback requests as super_user, so the dev server's auth guard passes.
+		// A request from localhost needs no credentials, so it passes the dev server's auth guard.
 		const page = await fetch(ctx.harper.httpURL, { headers: htmlHeaders });
 		strictEqual(page.status, 200);
 		const html = await page.text();
@@ -102,31 +184,141 @@ suite('harper dev: server-renders with HMR over HTTP, and falls through to Harpe
 		});
 		strictEqual(outcome, 'open', 'the gated HMR WebSocket upgrade is authorized and the handshake completes');
 	});
+
+	credentialTests(ctx);
+
+	test('the HMR WebSocket accepts the session cookie Harper set for its own origin only', async () => {
+		const Origin = `http://${customHost}`;
+		const id = sessionIdOf(await logIn(ctx, Origin));
+		for (const name of [cookieName, earlierCookieName]) {
+			const headers = { ...upgradeHeaders, Host: customHost, Cookie: `${name}=${id}` };
+			const upgrade = (origin: string) => statusFor(ctx.harper.httpURL, HMR_PATH, { ...headers, Origin: origin });
+			strictEqual(await upgrade(Origin), 101, `${name}: its own origin`);
+			strictEqual(await upgrade('http://other.example.com'), 401, `${name}: another origin`);
+			strictEqual(await upgrade(namesake), 401, `${name}: an origin that differs only in punctuation`);
+		}
+		const headers = { ...upgradeHeaders, Host: customHost, Origin: 'null', Cookie: `null-hdb-session=${id}` };
+		strictEqual(await statusFor(ctx.harper.httpURL, HMR_PATH, headers), 401, 'an opaque origin has none');
+	});
+
+	test('the HMR WebSocket chooses between two session cookies as Harper does', async () => {
+		const Origin = `http://${customHost}`;
+		const live = sessionIdOf(await logIn(ctx, Origin));
+		const signedOut = await logIn(ctx, Origin);
+		await logOut(ctx, Origin, signedOut);
+		const visit = await fetch(`${ctx.harper.httpURL}/Visits/`, { method: 'POST', body: '{}' });
+		for (const [first, id, sameName, earlierName] of [
+			['is left over from another Harper on this host and port', 'none', 101, 101],
+			['was signed out', sessionIdOf(signedOut), 401, 401],
+			['never had a user', sessionIdOf(sessionCookieOf(visit)), 101, 401],
+		] as Array<[string, string, number, number]>) {
+			const upgrade = (secondName: string) => {
+				const Cookie = `${cookieName}=${id}; ${secondName}=${live}`;
+				return statusFor(ctx.harper.httpURL, HMR_PATH, { ...upgradeHeaders, Host: customHost, Origin, Cookie });
+			};
+			strictEqual(await upgrade(cookieName), sameName, `the first ${first}`);
+			strictEqual(await upgrade(earlierCookieName), earlierName, `the first ${first}, the second has the earlier name`);
+		}
+	});
 });
 
 /**
- * Derive an SPA variant of the fixture — the same app, with `ssr` dropped from the component config — in a
- * scratch directory. Harper v5's module loader realpath-checks every import against the application
- * directory and rejects symlinks, so this has to be a physical copy, `node_modules` included.
+ * Derive a variant of the fixture — the same app, with a part of the component config replaced — in a scratch
+ * directory. Harper v5's module loader realpath-checks every import against the application directory and rejects
+ * symlinks, so this has to be a physical copy, `node_modules` included.
  */
-function makeSpaFixture(): string {
-	const dir = mkdtempSync(join(scratchParent, 'spa-fixture-'));
+function makeFixtureVariant(part: RegExp, replacement = ''): string {
+	const dir = mkdtempSync(join(scratchParent, 'fixture-variant-'));
 	cpSync(fixtureDir, dir, { recursive: true });
-	const config = readFileSync(join(fixtureDir, 'config.yaml'), 'utf8').replace(/^[ \t]*ssr:.*\n/m, '');
-	writeFileSync(join(dir, 'config.yaml'), config);
+	const config = readFileSync(join(fixtureDir, 'config.yaml'), 'utf8');
+	ok(part.test(config), `the fixture's config has ${part}`);
+	writeFileSync(join(dir, 'config.yaml'), config.replace(part, replacement));
 	return dir;
 }
+
+suite('harper dev without `static`: Harper authenticates a request before the plugin sees it', () => {
+	const ctx = {} as StartedHarperTestContext;
+	let variantDir: string;
+	before(async () => {
+		// `static` asks to run before authentication, which puts the plugin's own handler ahead of it as well
+		variantDir = makeFixtureVariant(/^static:[^]*/m);
+		await setupHarperWithFixture(ctx, variantDir, { harperBinPath, env: { DEV_MODE: 'true' } });
+	});
+	after(async () => {
+		await teardownHarper(ctx);
+		if (variantDir) rmSync(variantDir, { recursive: true, force: true });
+	});
+
+	credentialTests(ctx);
+
+	test('a session Harper resolved is accepted on a custom hostname, from its own origin only', async () => {
+		const Origin = `http://${customHost}`;
+		const Cookie = await logIn(ctx, Origin);
+		const get = (headers: Record<string, string>) =>
+			statusFor(ctx.harper.httpURL, '/@vite/client', { Host: customHost, ...headers });
+		strictEqual(await get({ Cookie }), 200, 'no Origin, as when a page is opened');
+		strictEqual(await get({ Cookie, Origin }), 200, 'its own origin');
+		strictEqual(await get({ Cookie, Origin: 'http://other.example.com' }), 401, 'another origin');
+		strictEqual(await get({ Cookie, Origin: namesake }), 401, 'an origin that differs only in punctuation');
+		strictEqual(await get({ Cookie, ...noReferrerForm }), 200, 'its own page with a no-referrer policy');
+		strictEqual(await get({ Cookie, ...noReferrerForm, 'Sec-Fetch-Site': 'cross-site' }), 401, 'an opaque origin');
+		const shared = `null-hdb-session=${sessionIdOf(Cookie)}`;
+		strictEqual(await get({ Cookie: shared, Origin: 'null' }), 401, 'a cookie named null');
+		strictEqual(await get({ Cookie: Cookie.replace(/=.*/, '=none') }), 401, 'a session that does not exist');
+	});
+
+	test('a token Harper verified is accepted on a custom hostname', async () => {
+		const response = await fetch(ctx.harper.operationsAPIURL, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ operation: 'create_authentication_tokens', ...ctx.harper.admin }),
+		});
+		const { operation_token: token } = await response.json();
+		const get = (Authorization: string) =>
+			statusFor(ctx.harper.httpURL, '/@vite/client', { Host: customHost, Authorization });
+		strictEqual(await get(`Bearer ${token}`), 200);
+		strictEqual(await get('Bearer invalid'), 401, 'a token that is not valid');
+		strictEqual(await get('Unknown'), 401, 'a scheme Harper does not know');
+	});
+});
+
+suite('harper dev with `authorizeLocal: false` in Harper’s config', () => {
+	const ctx = {} as StartedHarperTestContext;
+	const config = { authentication: { authorizeLocal: false } };
+	let variantDir: string;
+	before(async () => {
+		// an app's `.env` must not turn it back on
+		variantDir = makeFixtureVariant(/^/, "loadEnv:\n  files: '.env'\n\n");
+		writeFileSync(join(variantDir, '.env'), 'AUTHENTICATION_AUTHORIZELOCAL=true\n');
+		await setupHarperWithFixture(ctx, variantDir, { harperBinPath, env: { DEV_MODE: 'true' }, config });
+	});
+	after(async () => {
+		await teardownHarper(ctx);
+		if (variantDir) rmSync(variantDir, { recursive: true, force: true });
+	});
+
+	test('localhost needs credentials as well', async () => {
+		const { username, password } = ctx.harper.admin;
+		const Host = 'localhost:9926';
+		const Authorization = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
+		strictEqual(await statusFor(ctx.harper.httpURL, '/@vite/client', { Host }), 401, 'HTTP');
+		strictEqual(await statusFor(ctx.harper.httpURL, '/@vite/client', { Host, Authorization }), 200, 'HTTP');
+		strictEqual(await statusFor(ctx.harper.httpURL, HMR_PATH, { ...upgradeHeaders, Host }), 401, 'HMR WebSocket');
+		const upgrade = await statusFor(ctx.harper.httpURL, HMR_PATH, { ...upgradeHeaders, Host, Authorization });
+		strictEqual(upgrade, 101, 'HMR WebSocket');
+	});
+});
 
 suite('harper dev (SPA): serves the app shell for navigations and falls through for everything else', () => {
 	const ctx = {} as StartedHarperTestContext;
 	let spaFixtureDir: string;
 	before(async () => {
-		spaFixtureDir = makeSpaFixture();
+		spaFixtureDir = makeFixtureVariant(/^[ \t]*ssr:.*\n/m);
 		await setupHarperWithFixture(ctx, spaFixtureDir, { harperBinPath, env: { DEV_MODE: 'true' } });
 	});
 	after(async () => {
 		await teardownHarper(ctx);
-		rmSync(spaFixtureDir, { recursive: true, force: true });
+		if (spaFixtureDir) rmSync(spaFixtureDir, { recursive: true, force: true });
 	});
 
 	test('HTML navigations get the app shell with the Vite HMR client injected', async () => {

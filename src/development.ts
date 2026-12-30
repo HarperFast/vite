@@ -51,8 +51,8 @@ export async function setupDevelopment(scope: Scope, ssrEntry?: string) {
 
 	// The Vite dev server exposes powerful endpoints (on-the-fly module transforms, arbitrary file reads
 	// via `/@fs/`). Run a super_user Basic-auth check ahead of it in the middleware chain so HMR can't be
-	// reached by unauthenticated clients if the dev server is ever exposed beyond localhost. Local dev is
-	// unaffected: Harper auto-authorizes loopback requests as super_user under `authorizeLocal`.
+	// reached by unauthenticated clients if the dev server is ever exposed beyond localhost. Requests sent
+	// from localhost need no credentials under `authorizeLocal`.
 	const authenticate = superUserAuth(scope, 'Harper Vite dev server (HMR)');
 
 	const vite: Middleware = ssrEntry
@@ -84,7 +84,7 @@ export async function setupDevelopment(scope: Scope, ssrEntry?: string) {
  *
  * Registered as a run-first Harper `upgrade` handler, it claims only upgrades on `HMR_PATH` and lets every
  * other upgrade fall through to Harper. Harper does not run its auth layer on the upgrade chain, so we
- * authenticate the raw request ourselves (see `authenticateUpgrade`); an authenticated super_user's upgrade
+ * authenticate the raw request ourselves (see `isUpgradeAuthorized`); an authenticated super_user's upgrade
  * is handed to Vite via the bridge, and anyone else gets a `401` and the socket closed.
  *
  * Harper only wires its upgrade chain to the socket once some WebSocket consumer is registered, so we also
